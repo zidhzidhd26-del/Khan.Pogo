@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Khan.Pogo Controller</title>
+  <style>
+    * { box-sizing: border-box; font-family: Arial, sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #0b0f19;
+      color: #e5e7eb;
+      padding: 16px;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    .card {
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    h1, h2 { margin: 0 0 12px; color: #34d399; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    input, select, button {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #374151;
+      background: #0f172a;
+      color: #fff;
+      font-size: 14px;
+    }
+    button {
+      background: #10b981;
+      border-color: #10b981;
+      color: #06281e;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.danger { background: #ef4444; border-color: #ef4444; color: #fff; }
+    button.secondary { background: #374151; border-color: #4b5563; color: #fff; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td {
+      border-bottom: 1px solid #1f2937;
+      padding: 10px 8px;
+      text-align: left;
+      font-size: 13px;
+    }
+    .hidden { display: none; }
+    .msg { color: #f87171; margin-top: 8px; font-size: 13px; }
+    .ok { color: #34d399; margin-top: 8px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="authCard" class="card" style="max-width:420px;margin:60px auto;">
+      <h1>KP Controller</h1>
+      <div class="row">
+        <input id="adminPass" type="password" placeholder="Enter admin password" style="flex:1;" />
+        <button onclick="unlockAdmin()">Unlock</button>
+      </div>
+      <div id="authMsg" class="msg"></div>
+    </div>
+
+    <div id="panelCard" class="hidden">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Khan.Pogo Admin Controller</h2>
+          <button class="secondary" onclick="lockAdmin()">Lock</button>
+        </div>
+
+        <div class="row">
+          <input id="appTitleInput" type="text" placeholder="App title" style="flex:1;min-width:200px;" />
+          <input id="announcementInput" type="text" placeholder="Announcement text" style="flex:2;min-width:240px;" />
+          <label style="display:flex;align-items:center;gap:6px;">
+            <input id="btnEnabledInput" type="checkbox" />
+            Action button enabled
+          </label>
+          <button onclick="saveSettings()">Save Settings</button>
+        </div>
+        <div id="settingsMsg" class="ok"></div>
+      </div>
+
+      <div class="card">
+        <h2>Users & Manual Wallet Control</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Ref Code</th>
+                <th>Refs</th>
+                <th>Balance</th>
+                <th>Plan</th>
+                <th>Status</th>
+                <th>Adjust Balance</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "khan_pogo_manual_db_v1";
+    const ADMIN_PASS = "Kp#9284!X7mQ3Lz";
+
+    function loadDB() {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+      return {
+        appName: "Khan.Pogo",
+        buttonLabel: "Play",
+        announcement: "Welcome to Khan.Pogo",
+        buttonEnabled: true,
+        users: []
+      };
+    }
+
+    function saveDB(db) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    }
+
+    function unlockAdmin() {
+      const val = document.getElementById("adminPass").value;
+      if (val === ADMIN_PASS) {
+        sessionStorage.setItem("kp_admin_auth", "1");
+        document.getElementById("authCard").classList.add("hidden");
+        document.getElementById("panelCard").classList.remove("hidden");
+        renderPanel();
+      } else {
+        document.getElementById("authMsg").textContent = "Invalid password.";
+      }
+    }
+
+    function lockAdmin() {
+      sessionStorage.removeItem("kp_admin_auth");
+      document.getElementById("panelCard").classList.add("hidden");
+      document.getElementById("authCard").classList.remove("hidden");
+      document.getElementById("adminPass").value = "";
+    }
+
+    function saveSettings() {
+      const db = loadDB();
+      db.appName = document.getElementById("appTitleInput").value.trim() || "Khan.Pogo";
+      db.announcement = document.getElementById("announcementInput").value.trim();
+      db.buttonEnabled = document.getElementById("btnEnabledInput").checked;
+      saveDB(db);
+      document.getElementById("settingsMsg").textContent = "Settings saved.";
+      setTimeout(() => { document.getElementById("settingsMsg").textContent = ""; }, 2000);
+    }
+
+    function adjustBalance(userId, sign) {
+      const input = document.getElementById("amt_" + userId);
+      const amount = Number(input.value);
+      if (!Number.isFinite(amount) || amount <= 0) return;
+
+      const db = loadDB();
+      const user = db.users.find(u => u.id === userId);
+      if (!user) return;
+
+      const nextBal = (Number(user.balance) || 0) + sign * amount;
+      user.balance = Math.max(0, nextBal);
+      saveDB(db);
+      input.value = "";
+      renderPanel();
+    }
+
+    function changePlan(userId, plan) {
+      const db = loadDB();
+      const user = db.users.find(u => u.id === userId);
+      if (!user) return;
+      user.plan = plan;
+      saveDB(db);
+      renderPanel();
+    }
+
+    function toggleStatus(userId) {
+      const db = loadDB();
+      const user = db.users.find(u => u.id === userId);
+      if (!user) return;
+      user.active = !user.active;
+      saveDB(db);
+      renderPanel();
+    }
+
+    function renderPanel() {
+      const db = loadDB();
+      document.getElementById("appTitleInput").value = db.appName || "Khan.Pogo";
+      document.getElementById("announcementInput").value = db.announcement || "";
+      document.getElementById("btnEnabledInput").checked = Boolean(db.buttonEnabled);
+
+      const tbody = document.getElementById("usersBody");
+      tbody.innerHTML = "";
+
+      if (!db.users.length) {
+        tbody.innerHTML = '<tr><td colspan="8">No users yet.</td></tr>';
+        return;
+      }
+
+      const plans = ["Free", "Basic", "Pro", "VIP"];
+
+      db.users.forEach(u => {
+        const tr = document.createElement("tr");
+        const optionsHtml = plans.map(p =>
+          `<option value="${p}" ${u.plan === p ? "selected" : ""}>${p}</option>`
+        ).join("");
+
+        tr.innerHTML = `
+          <td>${u.username}</td>
+          <td>${u.refCode || "-"}</td>
+          <td>${u.refCount || 0}</td>
+          <td>${u.balance || 0}</td>
+          <td>
+            <select onchange="changePlan('${u.id}', this.value)">${optionsHtml}</select>
+          </td>
+          <td>${u.active ? "Active" : "Blocked"}</td>
+          <td>
+            <input id="amt_${u.id}" type="number" min="1" placeholder="Amt" style="width:75px;" />
+            <button onclick="adjustBalance('${u.id}', 1)">+</button>
+            <button class="danger" onclick="adjustBalance('${u.id}', -1)">-</button>
+          </td>
+          <td>
+            <button class="secondary" onclick="toggleStatus('${u.id}')">
+              ${u.active ? "Block" : "Activate"}
+            </button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    if (sessionStorage.getItem("kp_admin_auth") === "1") {
+      document.getElementById("authCard").classList.add("hidden");
+      document.getElementById("panelCard").classList.remove("hidden");
+      renderPanel();
+    }
+  </script>
+</body>
+</html>
