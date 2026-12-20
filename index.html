@@ -1,0 +1,845 @@
+const express = require('express');
+const helmet = require('helmet');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const HOST = '0.0.0.0';
+
+// 15-character Controller Password
+const CONTROLLER_PASS = (process.env.CONTROLLER_PASS || 'KhanPogo@202699').slice(0, 15);
+
+app.disable('x-powered-by');
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '25kb' }));
+app.use(express.urlencoded({ extended: true }));
+
+const DB_FILE = path.join(__dirname, 'khan_pogo_db.json');
+
+const DEFAULT_PLANS = [
+  { id: 'plan1', name: 'PLAN 1', price: 433, profit: 100, days: 90, total: 9000 },
+  { id: 'plan2', name: 'PLAN 2', price: 833, profit: 200, days: 90, total: 18000 },
+  { id: 'plan3', name: 'PLAN 3', price: 1633, profit: 400, days: 90, total: 36000 },
+  { id: 'plan4', name: 'PLAN 4', price: 3233, profit: 800, days: 90, total: 72000 },
+  { id: 'plan5', name: 'PLAN 5', price: 6233, profit: 1200, days: 90, total: 108000 },
+  { id: 'plan6', name: 'PLAN 6', price: 12233, profit: 2000, days: 90, total: 180000 },
+  { id: 'plan7', name: 'PLAN 7', price: 15433, profit: 3000, days: 90, total: 270000 },
+  { id: 'plan8', name: 'PLAN 8', price: 30833, profit: 7500, days: 90, total: 675000 },
+  { id: 'plan9', name: 'PLAN 9', price: 61833, profit: 15000, days: 90, total: 1350000 },
+  { id: 'plan10', name: 'PLAN 10', price: 125833, profit: 31500, days: 90, total: 2835000 },
+  { id: 'plan11', name: 'PLAN 11', price: 225833, profit: 56400, days: 90, total: 5076000 },
+  { id: 'plan12', name: 'PLAN 12', price: 125833, profit: 31500, days: 90, total: 2835000 },
+  { id: 'plan13', name: 'PLAN 13', price: 225833, profit: 56400, days: 90, total: 5076000 }
+];
+
+function loadDB() {
+  if (!fs.existsSync(DB_FILE)) {
+    const initial = {
+      users: [],
+      sessions: [],
+      deposits: [],
+      withdrawals: [],
+      purchases: [],
+      settings: {
+        depositGateway: 'JazzCash',
+        depositAccount: '03023592478',
+        depositHolder: 'Khan.Pogo',
+        withdrawChannels: 'JazzCash / EasyPaisa / Bank'
+      },
+      plans: DEFAULT_PLANS,
+      counters: { users: 0, deposits: 0, withdrawals: 0, purchases: 0 }
+    };
+    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2));
+    return initial;
+  }
+  const db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+  if (!db.settings) {
+    db.settings = {
+      depositGateway: 'JazzCash',
+      depositAccount: '03023592478',
+      depositHolder: 'Khan.Pogo',
+      withdrawChannels: 'JazzCash / EasyPaisa / Bank'
+    };
+  }
+  if (!Array.isArray(db.plans) || db.plans.length === 0) db.plans = DEFAULT_PLANS;
+  return db;
+}
+
+function saveDB(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function sha(v) {
+  return crypto.createHash('sha256').update(v).digest('hex');
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const key = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${key}`;
+}
+
+function verifyPassword(password, stored) {
+  try {
+    const [salt, key] = stored.split(':');
+    const a = Buffer.from(key, 'hex');
+    const b = crypto.scryptSync(password, salt, 64);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function getCookie(req, name) {
+  const raw = req.headers.cookie || '';
+  const hit = raw.split(';').map((x) => x.trim()).find((x) => x.startsWith(name + '='));
+  return hit ? decodeURIComponent(hit.slice(name.length + 1)) : '';
+}
+
+function setSession(res, userId) {
+  const db = loadDB();
+  const token = crypto.randomBytes(32).toString('hex');
+  const csrf = crypto.randomBytes(24).toString('hex');
+  const tokenHash = sha(token);
+  db.sessions = db.sessions.filter((s) => s.token_hash !== tokenHash);
+  db.sessions.push({ token_hash: tokenHash, user_id: userId, csrf, expires: Date.now() + 7 * 86400000 });
+  saveDB(db);
+  res.setHeader('Set-Cookie', `kp_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
+  return csrf;
+}
+
+function auth(req, res, next) {
+  const token = getCookie(req, 'kp_session');
+  if (!token) return res.status(401).json({ error: 'पहले लॉग इन करें।' });
+  const db = loadDB();
+  const tokenHash = sha(token);
+  const s = db.sessions.find((x) => x.token_hash === tokenHash);
+  if (!s || s.expires < Date.now()) {
+    db.sessions = db.sessions.filter((x) => x.token_hash !== tokenHash);
+    saveDB(db);
+    return res.status(401).json({ error: 'सेशन समाप्त हो गया।' });
+  }
+  const u = db.users.find((x) => x.id === s.user_id);
+  if (!u) return res.status(401).json({ error: 'यूज़र नहीं मिला।' });
+  req.user = u;
+  req.csrf = s.csrf;
+  req.tokenHash = tokenHash;
+  next();
+}
+
+function verifyCsrf(req, res, next) {
+  const t = req.headers['x-csrf-token'];
+  if (!t || t !== req.csrf) return res.status(403).json({ error: 'CSRF अमान्य है।' });
+  next();
+}
+
+const ctrlTokens = new Map();
+function requireController(req, res, next) {
+  const hdr = String(req.headers['x-controller-token'] || '');
+  const exp = ctrlTokens.get(hdr);
+  if (!hdr || !exp || exp < Date.now()) {
+    return res.status(401).json({ error: 'Controller unlock आवश्यक है।' });
+  }
+  next();
+}
+
+app.post('/api/register', (req, res) => {
+  const username = String(req.body.username || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  if (!/^[a-z0-9_]{3,24}$/.test(username)) return res.status(400).json({ error: 'Username 3-24 अक्षरों का हो।' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password कम से कम 6 अक्षरों का हो।' });
+  const db = loadDB();
+  if (db.users.some((u) => u.username === username)) return res.status(409).json({ error: 'Username पहले से मौजूद है।' });
+  db.counters.users += 1;
+  const user = {
+    id: db.counters.users,
+    username,
+    password_hash: hashPassword(password),
+    balance: 0,
+    total_deposit: 0,
+    total_withdraw: 0,
+    referral_code: crypto.randomBytes(4).toString('hex'),
+    created_at: new Date().toISOString()
+  };
+  db.users.push(user);
+  saveDB(db);
+  res.json({ csrf: setSession(res, user.id) });
+});
+
+app.post('/api/login', (req, res) => {
+  const username = String(req.body.username || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  const db = loadDB();
+  const user = db.users.find((u) => u.username === username);
+  if (!user || !verifyPassword(password, user.password_hash)) return res.status(401).json({ error: 'गलत Username या Password।' });
+  res.json({ csrf: setSession(res, user.id) });
+});
+
+app.get('/api/me', auth, (req, res) => {
+  const db = loadDB();
+  res.json({
+    username: req.user.username,
+    balance: Number(req.user.balance || 0).toFixed(2),
+    total_deposit: Number(req.user.total_deposit || 0).toFixed(2),
+    total_withdraw: Number(req.user.total_withdraw || 0).toFixed(2),
+    referral_code: req.user.referral_code,
+    csrf: req.csrf,
+    settings: db.settings,
+    plans: db.plans
+  });
+});
+
+app.post('/api/logout', auth, verifyCsrf, (req, res) => {
+  const db = loadDB();
+  db.sessions = db.sessions.filter((s) => s.token_hash !== req.tokenHash);
+  saveDB(db);
+  res.setHeader('Set-Cookie', 'kp_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.post('/api/plan-deposit', auth, verifyCsrf, (req, res) => {
+  const planId = String(req.body.planId || '').trim();
+  const reference = String(req.body.reference || '').trim();
+  const db = loadDB();
+  const plan = db.plans.find((p) => p.id === planId);
+  if (!plan || !reference) return res.status(400).json({ error: 'Plan और Transaction TID आवश्यक है।' });
+  db.counters.deposits += 1;
+  db.deposits.push({
+    id: db.counters.deposits,
+    user_id: req.user.id,
+    username: req.user.username,
+    amount: plan.price,
+    credited_amount: 0,
+    suggested_credit: plan.profit,
+    plan_id: plan.id,
+    plan_name: plan.name,
+    gateway: db.settings.depositGateway,
+    account: db.settings.depositAccount,
+    reference,
+    status: 'pending',
+    created_at: new Date().toISOString()
+  });
+  saveDB(db);
+  res.json({ ok: true });
+});
+
+app.post('/api/withdraw', auth, verifyCsrf, (req, res) => {
+  const amount = Number(req.body.amount);
+  const account = String(req.body.account || '').trim();
+  if (!Number.isFinite(amount) || amount < 1 || amount > 5000000 || !account) {
+    return res.status(400).json({ error: 'सही रकम और अकाउंट नंबर दर्ज करें।' });
+  }
+  const db = loadDB();
+  const user = db.users.find((u) => u.id === req.user.id);
+  if (!user || user.balance < amount) return res.status(400).json({ error: 'बैलेंस अपर्याप्त है।' });
+  user.balance -= amount;
+  db.counters.withdrawals += 1;
+  db.withdrawals.push({
+    id: db.counters.withdrawals,
+    user_id: req.user.id,
+    username: req.user.username,
+    amount,
+    account,
+    channels: db.settings.withdrawChannels,
+    status: 'pending',
+    created_at: new Date().toISOString()
+  });
+  saveDB(db);
+  res.json({ ok: true });
+});
+
+app.get('/api/history', auth, (req, res) => {
+  const db = loadDB();
+  const dep = db.deposits.filter((d) => d.user_id === req.user.id).map((x) => ({
+    ...x,
+    type: 'Plan Deposit (' + x.plan_name + ')',
+    status: x.status === 'approved' ? 'Approved (Credited Rs ' + (x.credited_amount ?? x.suggested_credit ?? 0) + ')' : x.status
+  }));
+  const wd = db.withdrawals.filter((w) => w.user_id === req.user.id).map((x) => ({ ...x, type: 'Withdraw' }));
+  const items = [...dep, ...wd].sort((a, b) => new Date(b.created_at) - new Date(a.created_at)).slice(0, 25);
+  res.json({ items });
+});
+
+// --- Controller Routes ---
+app.post('/api/controller/unlock', (req, res) => {
+  const pass = String(req.body.password || '');
+  if (pass.length !== 15 || pass !== CONTROLLER_PASS) {
+    return res.status(401).json({ error: '15-अंकों का Controller पासवर्ड गलत है।' });
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  ctrlTokens.set(token, Date.now() + 2 * 3600000);
+  res.json({ token });
+});
+
+app.get('/api/controller/state', requireController, (req, res) => {
+  const db = loadDB();
+  res.json({
+    settings: db.settings,
+    plans: db.plans,
+    deposits: [...db.deposits].sort((a, b) => b.id - a.id),
+    withdrawals: [...db.withdrawals].sort((a, b) => b.id - a.id),
+    users: db.users.map((u) => ({ id: u.id, username: u.username, balance: u.balance, total_deposit: u.total_deposit, total_withdraw: u.total_withdraw }))
+  });
+});
+
+app.post('/api/controller/settings', requireController, (req, res) => {
+  const db = loadDB();
+  const gateway = String(req.body.depositGateway || 'JazzCash').trim();
+  const account = String(req.body.depositAccount || '').trim();
+  const holder = String(req.body.depositHolder || 'Khan.Pogo').trim();
+  const channels = String(req.body.withdrawChannels || 'JazzCash').trim();
+  if (!account) return res.status(400).json({ error: 'Deposit नंबर/अकाउंट खाली नहीं हो सकता।' });
+  db.settings = {
+    depositGateway: ['JazzCash', 'EasyPaisa', 'Bank'].includes(gateway) ? gateway : 'JazzCash',
+    depositAccount: account,
+    depositHolder: holder,
+    withdrawChannels: channels
+  };
+  saveDB(db);
+  res.json({ ok: true, settings: db.settings });
+});
+
+app.post('/api/controller/plans', requireController, (req, res) => {
+  const incoming = Array.isArray(req.body.plans) ? req.body.plans : [];
+  if (incoming.length === 0) return res.status(400).json({ error: 'Plans डेटा खाली है।' });
+  const db = loadDB();
+  db.plans = incoming.map((p, idx) => ({
+    id: String(p.id || `plan${idx + 1}`),
+    name: String(p.name || `PLAN ${idx + 1}`).trim(),
+    price: Math.max(1, Number(p.price) || 0),
+    profit: Math.max(0, Number(p.profit) || 0),
+    days: Math.max(1, Number(p.days) || 90),
+    total: Math.max(0, Number(p.total) || 0)
+  }));
+  saveDB(db);
+  res.json({ ok: true, plans: db.plans });
+});
+
+app.post('/api/controller/deposit-action', requireController, (req, res) => {
+  const id = Number(req.body.id);
+  const action = req.body.action === 'approve' ? 'approved' : 'rejected';
+  const creditAmount = Number(req.body.creditAmount);
+  const db = loadDB();
+  const dep = db.deposits.find((d) => d.id === id);
+  if (!dep) return res.status(404).json({ error: 'Deposit नहीं मिला।' });
+  if (dep.status === 'pending') {
+    dep.status = action;
+    if (action === 'approved') {
+      const amountToCredit = Number.isFinite(creditAmount) && creditAmount >= 0 ? creditAmount : (dep.suggested_credit ?? 0);
+      dep.credited_amount = amountToCredit;
+      const user = db.users.find((u) => u.id === dep.user_id);
+      if (user) {
+        user.balance = Number(user.balance || 0) + amountToCredit;
+        user.total_deposit = Number(user.total_deposit || 0) + Number(dep.amount || 0);
+      }
+      db.counters.purchases += 1;
+      db.purchases.push({
+        id: db.counters.purchases,
+        user_id: dep.user_id,
+        username: dep.username,
+        plan_name: dep.plan_name,
+        amount: dep.amount,
+        status: 'Active',
+        created_at: new Date().toISOString()
+      });
+    }
+    saveDB(db);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/controller/manual-credit', requireController, (req, res) => {
+  const userId = Number(req.body.userId);
+  const amount = Number(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 5000000) return res.status(400).json({ error: 'सही रकम डालें।' });
+  const db = loadDB();
+  const user = db.users.find((u) => u.id === userId);
+  if (!user) return res.status(404).json({ error: 'यूज़र नहीं मिला।' });
+  user.balance = Number(user.balance || 0) + amount;
+  saveDB(db);
+  res.json({ ok: true });
+});
+
+app.post('/api/controller/withdraw-action', requireController, (req, res) => {
+  const id = Number(req.body.id);
+  const action = req.body.action === 'approve' ? 'approved' : 'rejected';
+  const db = loadDB();
+  const wd = db.withdrawals.find((w) => w.id === id);
+  if (!wd) return res.status(404).json({ error: 'Withdraw नहीं मिला।' });
+  if (wd.status === 'pending') {
+    wd.status = action;
+    const user = db.users.find((u) => u.id === wd.user_id);
+    if (action === 'rejected' && user) user.balance = Number(user.balance || 0) + Number(wd.amount || 0);
+    if (action === 'approved' && user) user.total_withdraw = Number(user.total_withdraw || 0) + Number(wd.amount || 0);
+    saveDB(db);
+  }
+  res.json({ ok: true });
+});
+
+app.get('/', (req, res) => {
+  res.type('html').send(`<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Khan.Pogo</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif}
+body{background:#061224;color:#f8fafc;padding-bottom:84px}
+.header{background:linear-gradient(135deg,#0f766e,#1d4ed8,#0284c7);padding:16px;display:flex;align-items:center;gap:12px;border-bottom-left-radius:22px;border-bottom-right-radius:22px;box-shadow:0 10px 28px rgba(2,132,199,.32)}
+.container{padding:14px;max-width:740px;margin:0 auto}
+.card{background:#0d203b;border:1px solid #1e3a66;border-radius:16px;padding:16px;margin-bottom:14px}
+.bal-card{background:linear-gradient(135deg,#059669,#2563eb);border-radius:18px;padding:20px;margin-bottom:14px}
+.bal-card h2{font-size:28px;margin-top:6px}
+.row{display:flex;gap:10px;margin-bottom:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.stat{background:#0d203b;border:1px solid #1e3a66;border-radius:14px;padding:14px}
+.input,select{width:100%;padding:11px;border-radius:10px;border:1px solid #284b7a;background:#061224;color:#fff;margin-bottom:10px;font-size:14px}
+.btn{width:100%;padding:12px;border:0;border-radius:10px;font-weight:700;cursor:pointer;color:#fff;font-size:14px}
+.btn-ocean{background:linear-gradient(135deg,#0284c7,#10b981)}
+.btn-emerald{background:#10b981}
+.btn-red{background:#ef4444}
+.btn-lock{background:#16a34a;margin-top:10px;display:flex;align-items:center;justify-content:center;gap:8px;box-shadow:0 6px 18px rgba(22,163,74,.38)}
+.plan{background:#0d203b;border:1px solid #1e3a66;border-radius:16px;padding:14px;margin-bottom:12px}
+.plan-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.tag{background:#0ea5e9;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700}
+.plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:#061224;padding:10px;border-radius:10px;margin-bottom:12px;font-size:13px}
+.pay-box{background:#061224;border:1px dashed #34d399;border-radius:12px;padding:12px;text-align:center;margin-bottom:12px}
+.pay-num{font-size:20px;font-weight:800;color:#34d399;margin-top:4px}
+.nav{position:fixed;bottom:0;left:0;width:100%;background:#09182e;border-top:1px solid #1e3a66;display:flex;justify-content:space-around;padding:8px 0}
+.nav button{background:none;border:0;color:#94a3b8;font-size:12px;cursor:pointer}
+.nav button.active{color:#34d399;font-weight:700}
+.tab{display:none}.tab.active{display:block}.hidden{display:none}
+.hist-item{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid #173259;font-size:13px}
+.mini-btn{padding:6px 10px;border:0;border-radius:8px;color:#fff;font-weight:700;cursor:pointer;font-size:12px}
+.mini-inp{width:95px;padding:6px 8px;border-radius:8px;border:1px solid #284b7a;background:#061224;color:#fff;font-size:12px}
+.modal{position:fixed;inset:0;background:rgba(2,6,23,.84);display:flex;align-items:center;justify-content:center;padding:16px;z-index:200}
+.modal.hidden{display:none}
+.plan-edit-row{display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;gap:6px;margin-bottom:8px}
+.plan-edit-row input{margin-bottom:0;padding:8px;font-size:12px}
+</style>
+</head>
+<body onload="init()">
+<div class="header">
+  <svg width="52" height="52" viewBox="0 0 68 68" aria-label="Khan.Pogo Logo">
+    <defs>
+      <linearGradient id="kpLogo" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#34d399"/>
+        <stop offset="55%" stop-color="#0284c7"/>
+        <stop offset="100%" stop-color="#1d4ed8"/>
+      </linearGradient>
+    </defs>
+    <circle cx="34" cy="34" r="31" fill="url(#kpLogo)"/>
+    <circle cx="34" cy="34" r="25" fill="#061224" stroke="#a7f3d0" stroke-width="2"/>
+    <path d="M22 44V24h6v8l9-8h8l-10 9 11 11h-8l-8-8-1 1v7h-6z" fill="#34d399"/>
+  </svg>
+  <div>
+    <h3 id="top-title">Khan.Pogo</h3>
+    <div style="font-size:12px;color:#d1fae5;">pogo.blo.pogo • Plans & Controller</div>
+  </div>
+</div>
+
+<div class="container">
+  <div id="tab-auth" class="tab active">
+    <div class="card">
+      <h2 style="margin-bottom:12px;color:#34d399;">Khan.Pogo Login / Register</h2>
+      <input id="u" class="input" placeholder="Username (3-24 अक्षर)">
+      <input id="p" type="password" class="input" placeholder="Password (कम से कम 6 अक्षर)">
+      <div class="row">
+        <button class="btn btn-emerald" onclick="authReq('/api/register')">नया अकाउंट</button>
+        <button class="btn btn-ocean" onclick="authReq('/api/login')">लॉग इन</button>
+      </div>
+      <div id="auth-msg" style="color:#f87171;font-size:13px;text-align:center;"></div>
+    </div>
+  </div>
+
+  <div id="tab-dashboard" class="tab">
+    <div class="bal-card">
+      <div style="font-size:12px;opacity:.9;">ACCOUNT BALANCE</div>
+      <h2 id="bal">Rs 0.00</h2>
+    </div>
+    <div class="row">
+      <button class="btn btn-ocean" onclick="goTab('plans',1)">Plans चुनें</button>
+      <button class="btn btn-emerald" onclick="goTab('withdraw',2)">Withdraw</button>
+    </div>
+    <div class="grid2">
+      <div class="stat"><div style="font-size:12px;color:#94a3b8;">Total Deposit</div><b id="td">Rs 0.00</b></div>
+      <div class="stat"><div style="font-size:12px;color:#94a3b8;">Total Withdraw</div><b id="tw">Rs 0.00</b></div>
+    </div>
+    <div class="card">
+      <div style="font-size:13px;margin-bottom:8px;">Referral Link</div>
+      <input id="ref" class="input" readonly style="margin-bottom:0;font-size:12px;">
+    </div>
+    <div class="card">
+      <div style="font-size:14px;font-weight:700;margin-bottom:8px;">History</div>
+      <div id="hist">कोई रिकॉर्ड नहीं।</div>
+    </div>
+    <button class="btn btn-red" onclick="logout()">Logout</button>
+    <button class="btn btn-lock" onclick="openLockModal()">🔒 Controller Lock</button>
+  </div>
+
+  <div id="tab-plans" class="tab">
+    <div id="plans-list"></div>
+  </div>
+
+  <div id="tab-withdraw" class="tab">
+    <div class="card">
+      <h3 style="margin-bottom:10px;">Withdraw</h3>
+      <div id="wd-channels-note" style="font-size:12px;color:#34d399;margin-bottom:10px;">Methods: JazzCash / EasyPaisa / Bank</div>
+      <input id="wd-acc" class="input" placeholder="अकाउंट नंबर / बैंक डिटेल">
+      <input id="wd-amt" type="number" class="input" placeholder="रकम (Rs)">
+      <button class="btn btn-ocean" onclick="doWithdraw()">Withdraw Request भेजें</button>
+    </div>
+  </div>
+
+  <div id="tab-profile" class="tab">
+    <div class="card" style="text-align:center;">
+      <h3 id="prof-user" style="color:#34d399;margin-bottom:6px;">Khan.Pogo</h3>
+      <div id="prof-pay" style="font-size:13px;color:#94a3b8;">Gateway: JazzCash (03023592478)</div>
+    </div>
+  </div>
+
+  <div id="tab-controller" class="tab">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h3 style="color:#34d399;">Controller Panel</h3>
+        <button class="mini-btn" style="background:#1e3a66;" onclick="goTab('dashboard',0)">Back</button>
+      </div>
+      <label style="font-size:12px;color:#cbd5e1;">Deposit Gateway</label>
+      <select id="ctrl-gw" class="input">
+        <option value="JazzCash">JazzCash</option>
+        <option value="EasyPaisa">EasyPaisa</option>
+        <option value="Bank">Bank</option>
+      </select>
+      <label style="font-size:12px;color:#cbd5e1;">Deposit Number / Account</label>
+      <input id="ctrl-acc" class="input" placeholder="जैसे 03023592478 या EasyPaisa/Bank">
+      <label style="font-size:12px;color:#cbd5e1;">Account Holder</label>
+      <input id="ctrl-holder" class="input" placeholder="Account Name">
+      <label style="font-size:12px;color:#cbd5e1;">Withdraw Methods Label</label>
+      <input id="ctrl-wd" class="input" placeholder="जैसे JazzCash / EasyPaisa / Bank">
+      <button class="btn btn-emerald" onclick="saveCtrlSettings()">Payment Settings सेव करें</button>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;color:#fbbf24;">Pending Plan Deposits (Approve में अपनी मर्जी की रकम डालें)</h3>
+      <div id="ctrl-deposits">कोई नहीं।</div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;color:#38bdf8;">Users & Manual Balance Credit</h3>
+      <div id="ctrl-users">कोई यूज़र नहीं।</div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;color:#34d399;">Plans Editor (13 Plans)</h3>
+      <div class="plan-edit-row" style="font-size:11px;color:#94a3b8;">
+        <div>Name</div><div>Price</div><div>Daily</div><div>Total</div>
+      </div>
+      <div id="ctrl-plans-box"></div>
+      <button class="btn btn-ocean" style="margin-top:8px;" onclick="saveCtrlPlans()">सभी Plans सेव करें</button>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;color:#c084fc;">Pending Withdrawals</h3>
+      <div id="ctrl-withdrawals">कोई नहीं।</div>
+    </div>
+  </div>
+</div>
+
+<!-- Plan Click -> Deposit Modal -->
+<div id="plan-dep-modal" class="modal hidden">
+  <div class="card" style="width:100%;max-width:400px;margin:0;">
+    <h3 id="pd-title" style="color:#34d399;margin-bottom:6px;">PLAN 1</h3>
+    <div id="pd-info" style="font-size:13px;color:#cbd5e1;margin-bottom:10px;">Price: Rs 433 • Daily: Rs 100</div>
+    <div class="pay-box">
+      <div id="pd-gw" style="font-size:12px;color:#cbd5e1;">Gateway: JazzCash</div>
+      <div id="pd-num" class="pay-num">03023592478</div>
+      <div id="pd-holder" style="font-size:12px;color:#94a3b8;margin-top:2px;">Khan.Pogo</div>
+    </div>
+    <input id="pd-ref" class="input" placeholder="Payment के बाद Transaction ID / TID डालें">
+    <div class="row">
+      <button class="btn btn-emerald" onclick="submitPlanDeposit()">Deposit Request भेजें</button>
+      <button class="btn btn-red" onclick="closePlanDeposit()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- 15-char Controller Lock Modal -->
+<div id="lock-modal" class="modal hidden">
+  <div class="card" style="width:100%;max-width:380px;margin:0;">
+    <h3 style="color:#34d399;margin-bottom:8px;">🔒 Controller Unlock</h3>
+    <p style="font-size:12px;color:#94a3b8;margin-bottom:10px;">15-अंकों का पासवर्ड डालें</p>
+    <input id="ctrl-pass" type="password" maxlength="15" class="input" placeholder="15-character password">
+    <div class="row">
+      <button class="btn btn-emerald" onclick="unlockController()">Unlock</button>
+      <button class="btn btn-red" onclick="closeLockModal()">Cancel</button>
+    </div>
+    <div id="ctrl-err" style="color:#f87171;font-size:12px;text-align:center;"></div>
+  </div>
+</div>
+
+<nav id="nav" class="nav hidden">
+  <button class="active" onclick="goTab('dashboard',0)">Home</button>
+  <button onclick="goTab('plans',1)">Plans</button>
+  <button onclick="goTab('withdraw',2)">Withdraw</button>
+  <button onclick="goTab('profile',3)">Profile</button>
+</nav>
+
+<script>
+let csrf = '';
+let ctrlToken = '';
+let currentSettings = null;
+let currentPlans = [];
+let selectedPlan = null;
+const $ = (id) => document.getElementById(id);
+
+function applySettings(s) {
+  if (!s) return;
+  currentSettings = s;
+  $('wd-channels-note').textContent = 'Methods: ' + s.withdrawChannels;
+  $('prof-pay').textContent = 'Gateway: ' + s.depositGateway + ' (' + s.depositAccount + ')';
+  $('ctrl-gw').value = s.depositGateway;
+  $('ctrl-acc').value = s.depositAccount;
+  $('ctrl-holder').value = s.depositHolder || '';
+  $('ctrl-wd').value = s.withdrawChannels || '';
+}
+
+function renderPlans(plans) {
+  currentPlans = plans || [];
+  $('plans-list').innerHTML = currentPlans.map((p) =>
+    '<div class="plan">' +
+      '<div class="plan-top"><b>' + p.name + '</b><span class="tag">' + p.days + ' Days</span></div>' +
+      '<div class="plan-grid">' +
+        '<div>Price: <b>Rs ' + p.price + '</b></div>' +
+        '<div>Daily: <b>Rs ' + p.profit + '</b></div>' +
+        '<div>Days: <b>' + p.days + '</b></div>' +
+        '<div>Total: <b>Rs ' + Number(p.total).toLocaleString() + '</b></div>' +
+      '</div>' +
+      '<button class="btn btn-ocean" onclick="openPlanDeposit(\'' + p.id + '\')">Plan चुनें & Deposit करें</button>' +
+    '</div>'
+  ).join('');
+}
+
+function openPlanDeposit(planId) {
+  const p = currentPlans.find((x) => x.id === planId);
+  if (!p) return;
+  selectedPlan = p;
+  const s = currentSettings || { depositGateway: 'JazzCash', depositAccount: '03023592478', depositHolder: 'Khan.Pogo' };
+  $('pd-title').textContent = p.name + ' • Deposit';
+  $('pd-info').textContent = 'Plan Price: Rs ' + p.price + ' • Suggested Credit: Rs ' + p.profit;
+  $('pd-gw').textContent = 'Gateway: ' + s.depositGateway;
+  $('pd-num').textContent = s.depositAccount;
+  $('pd-holder').textContent = s.depositHolder || '';
+  $('pd-ref').value = '';
+  $('plan-dep-modal').classList.remove('hidden');
+}
+
+function closePlanDeposit() {
+  selectedPlan = null;
+  $('plan-dep-modal').classList.add('hidden');
+}
+
+async function submitPlanDeposit() {
+  if (!selectedPlan) return;
+  try {
+    await callApi('/api/plan-deposit', 'POST', { planId: selectedPlan.id, reference: $('pd-ref').value });
+    alert('Deposit request Controller को भेज दी गई है।');
+    closePlanDeposit();
+    goTab('dashboard', 0);
+    await init();
+  } catch (e) { alert(e.message); }
+}
+
+function goTab(name, idx) {
+  document.querySelectorAll('.tab').forEach((el) => el.classList.remove('active'));
+  $('tab-' + name).classList.add('active');
+  if (typeof idx === 'number') {
+    document.querySelectorAll('#nav button').forEach((b, i) => b.classList.toggle('active', i === idx));
+  }
+}
+
+async function callApi(url, method = 'GET', body, extraHeaders = {}) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, ...extraHeaders },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Error');
+  return data;
+}
+
+async function authReq(url) {
+  try {
+    const r = await callApi(url, 'POST', { username: $('u').value, password: $('p').value });
+    csrf = r.csrf;
+    await init();
+  } catch (e) { $('auth-msg').textContent = e.message; }
+}
+
+async function init() {
+  try {
+    const me = await callApi('/api/me');
+    csrf = me.csrf;
+    $('top-title').textContent = 'Khan.Pogo • ' + me.username;
+    $('prof-user').textContent = me.username;
+    $('bal').textContent = 'Rs ' + me.balance;
+    $('td').textContent = 'Rs ' + me.total_deposit;
+    $('tw').textContent = 'Rs ' + me.total_withdraw;
+    $('ref').value = location.origin + '/?ref=' + me.referral_code;
+    applySettings(me.settings);
+    renderPlans(me.plans);
+    $('tab-auth').classList.remove('active');
+    $('tab-dashboard').classList.add('active');
+    $('nav').classList.remove('hidden');
+    const h = await callApi('/api/history');
+    $('hist').innerHTML = h.items.length
+      ? h.items.map((x) => '<div class="hist-item"><span>' + x.type + ' (Rs ' + x.amount + ')</span><span>' + x.status + '</span></div>').join('')
+      : 'कोई रिकॉर्ड नहीं।';
+  } catch {
+    $('tab-auth').classList.add('active');
+    $('nav').classList.add('hidden');
+  }
+}
+
+async function doWithdraw() {
+  try {
+    await callApi('/api/withdraw', 'POST', { amount: Number($('wd-amt').value), account: $('wd-acc').value });
+    alert('Withdraw request submit हो गई।');
+    $('wd-amt').value = ''; $('wd-acc').value = '';
+    goTab('dashboard', 0); await init();
+  } catch (e) { alert(e.message); }
+}
+
+async function logout() {
+  try { await callApi('/api/logout', 'POST'); } catch {}
+  location.reload();
+}
+
+function openLockModal() {
+  $('ctrl-pass').value = '';
+  $('ctrl-err').textContent = '';
+  $('lock-modal').classList.remove('hidden');
+}
+
+function closeLockModal() {
+  $('lock-modal').classList.add('hidden');
+}
+
+async function unlockController() {
+  try {
+    const r = await callApi('/api/controller/unlock', 'POST', { password: $('ctrl-pass').value });
+    ctrlToken = r.token;
+    closeLockModal();
+    await loadControllerState();
+    goTab('controller');
+  } catch (e) { $('ctrl-err').textContent = e.message; }
+}
+
+async function loadControllerState() {
+  const st = await callApi('/api/controller/state', 'GET', null, { 'X-Controller-Token': ctrlToken });
+  applySettings(st.settings);
+
+  $('ctrl-deposits').innerHTML = st.deposits.length ? st.deposits.map((d) =>
+    '<div class="hist-item">' +
+      '<div><b>' + d.username + '</b> • ' + d.plan_name + ' (Rs ' + d.amount + ') • ' + d.gateway + ' • TID: ' + d.reference + ' • <i>' + d.status + '</i></div>' +
+      (d.status === 'pending'
+        ? '<div style="display:flex;gap:6px;align-items:center;">' +
+            '<input id="cred-' + d.id + '" class="mini-inp" type="number" value="' + (d.suggested_credit ?? 0) + '" title="Credit Amount">' +
+            '<button class="mini-btn" style="background:#10b981;" onclick="depAction(' + d.id + ',\'approve\')">Approve</button>' +
+            '<button class="mini-btn" style="background:#ef4444;" onclick="depAction(' + d.id + ',\'reject\')">Reject</button>' +
+          '</div>'
+        : '<span style="font-size:12px;color:#34d399;">Credited: Rs ' + (d.credited_amount ?? 0) + '</span>') +
+    '</div>'
+  ).join('') : 'कोई Deposit नहीं।';
+
+  $('ctrl-users').innerHTML = st.users.length ? st.users.map((u) =>
+    '<div class="hist-item">' +
+      '<div><b>' + u.username + '</b> • Bal: Rs ' + Number(u.balance || 0).toFixed(2) + '</div>' +
+      '<div style="display:flex;gap:6px;align-items:center;">' +
+        '<input id="addbal-' + u.id + '" class="mini-inp" type="number" placeholder="Rs">' +
+        '<button class="mini-btn" style="background:#0284c7;" onclick="manualCredit(' + u.id + ')">Add Balance</button>' +
+      '</div>'
+    '</div>'
+  ).join('') : 'कोई यूज़र नहीं।';
+
+  $('ctrl-plans-box').innerHTML = st.plans.map((p) =>
+    '<div class="plan-edit-row" data-id="' + p.id + '" data-days="' + p.days + '">' +
+      '<input class="p-name" value="' + p.name + '">' +
+      '<input class="p-price" type="number" value="' + p.price + '">' +
+      '<input class="p-profit" type="number" value="' + p.profit + '">' +
+      '<input class="p-total" type="number" value="' + p.total + '">' +
+    '</div>'
+  ).join('');
+
+  $('ctrl-withdrawals').innerHTML = st.withdrawals.length ? st.withdrawals.map((w) =>
+    '<div class="hist-item">' +
+      '<div><b>' + w.username + '</b> • Rs ' + w.amount + ' • ' + w.account + ' • <i>' + w.status + '</i></div>' +
+      (w.status === 'pending'
+        ? '<div style="display:flex;gap:6px;"><button class="mini-btn" style="background:#10b981;" onclick="wdAction(' + w.id + ',\'approve\')">Approve</button><button class="mini-btn" style="background:#ef4444;" onclick="wdAction(' + w.id + ',\'reject\')">Reject</button></div>'
+        : '') +
+    '</div>'
+  ).join('') : 'कोई Withdraw नहीं।';
+}
+
+async function saveCtrlSettings() {
+  try {
+    await callApi('/api/controller/settings', 'POST', {
+      depositGateway: $('ctrl-gw').value,
+      depositAccount: $('ctrl-acc').value,
+      depositHolder: $('ctrl-holder').value,
+      withdrawChannels: $('ctrl-wd').value
+    }, { 'X-Controller-Token': ctrlToken });
+    alert('Payment Settings सेव हो गईं।');
+    await init();
+  } catch (e) { alert(e.message); }
+}
+
+async function saveCtrlPlans() {
+  try {
+    const rows = [...document.querySelectorAll('#ctrl-plans-box .plan-edit-row')];
+    const plans = rows.map((row, i) => ({
+      id: row.dataset.id || ('plan' + (i + 1)),
+      days: Number(row.dataset.days) || 90,
+      name: row.querySelector('.p-name').value,
+      price: Number(row.querySelector('.p-price').value),
+      profit: Number(row.querySelector('.p-profit').value),
+      total: Number(row.querySelector('.p-total').value)
+    }));
+    await callApi('/api/controller/plans', 'POST', { plans }, { 'X-Controller-Token': ctrlToken });
+    alert('सभी 13 Plans सेव हो गए।');
+    await init();
+  } catch (e) { alert(e.message); }
+}
+
+async function depAction(id, action) {
+  const inp = $('cred-' + id);
+  const creditAmount = inp ? Number(inp.value) : undefined;
+  await callApi('/api/controller/deposit-action', 'POST', { id, action, creditAmount }, { 'X-Controller-Token': ctrlToken });
+  await loadControllerState();
+  await init();
+}
+
+async function manualCredit(userId) {
+  const amount = Number($('addbal-' + userId).value);
+  await callApi('/api/controller/manual-credit', 'POST', { userId, amount }, { 'X-Controller-Token': ctrlToken });
+  alert('Balance जोड़ दिया गया।');
+  await loadControllerState();
+  await init();
+}
+
+async function wdAction(id, action) {
+  await callApi('/api/controller/withdraw-action', 'POST', { id, action }, { 'X-Controller-Token': ctrlToken });
+  await loadControllerState();
+  await init();
+}
+</script>
+</body>
+</html>`);
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`Khan.Pogo running at http://127.0.0.1:${PORT}`);
+});
